@@ -238,30 +238,133 @@ def call_api(model_id, system_prompt, content, proxy=None):
 # Chunking: split large content into reviewable pieces
 # ---------------------------------------------------------------------------
 
+import re
+
+# Section-level split patterns, tried in order (first match wins)
+SECTION_PATTERNS = [
+    # Markdown headings: ## or ###
+    re.compile(r'^#{1,3}\s+', re.MULTILINE),
+    # LaTeX sections
+    re.compile(r'^\\(?:section|subsection|chapter)\{', re.MULTILINE),
+    # Python/JS function and class definitions
+    re.compile(r'^(?:def |class |function |export (?:default )?(?:function|class) )', re.MULTILINE),
+    # Org-mode headings
+    re.compile(r'^\*{1,3}\s+', re.MULTILINE),
+]
+
+def _detect_section_pattern(text):
+    """Find which section pattern best fits the text (>= 3 matches)."""
+    for pat in SECTION_PATTERNS:
+        if len(pat.findall(text)) >= 3:
+            return pat
+    return None
+
+def _split_by_pattern(text, pattern):
+    """Split text at pattern match positions, keeping the delimiter with the chunk that follows."""
+    positions = [m.start() for m in pattern.finditer(text)]
+    if not positions:
+        return [text]
+    # Always include start
+    if positions[0] != 0:
+        positions.insert(0, 0)
+    sections = []
+    for i, pos in enumerate(positions):
+        end = positions[i + 1] if i + 1 < len(positions) else len(text)
+        section = text[pos:end]
+        if section.strip():
+            sections.append(section)
+    return sections
+
+def _split_by_paragraphs(text):
+    """Split text at double-newline paragraph boundaries."""
+    parts = re.split(r'\n\s*\n', text)
+    return [p for p in parts if p.strip()]
+
+def _merge_small_chunks(chunks, max_chars):
+    """Merge consecutive chunks that are below max_chars when combined."""
+    merged = []
+    current = ""
+    for chunk in chunks:
+        if current and len(current) + len(chunk) + 2 > max_chars:
+            merged.append(current)
+            current = chunk
+        else:
+            current = current + "\n\n" + chunk if current else chunk
+    if current:
+        merged.append(current)
+    return merged
+
+def _break_oversized(chunk, max_chars):
+    """Break a single oversized chunk at paragraph or line boundaries."""
+    if len(chunk) <= max_chars:
+        return [chunk]
+    # Try paragraph split first
+    paragraphs = _split_by_paragraphs(chunk)
+    if len(paragraphs) > 1:
+        result = _merge_small_chunks(paragraphs, max_chars)
+        # Recursively break any still-oversized pieces
+        final = []
+        for piece in result:
+            if len(piece) > max_chars:
+                final.extend(_break_oversized_by_lines(piece, max_chars))
+            else:
+                final.append(piece)
+        return final
+    return _break_oversized_by_lines(chunk, max_chars)
+
+def _break_oversized_by_lines(text, max_chars):
+    """Last resort: split at line boundaries."""
+    chunks = []
+    lines = text.split('\n')
+    current_lines = []
+    current_len = 0
+    for line in lines:
+        line_len = len(line) + 1
+        if current_len + line_len > max_chars and current_lines:
+            chunks.append('\n'.join(current_lines))
+            current_lines = []
+            current_len = 0
+        current_lines.append(line)
+        current_len += line_len
+    if current_lines:
+        chunks.append('\n'.join(current_lines))
+    return chunks
+
 def split_into_chunks(text, max_chars=10000):
-    """Split text into chunks, breaking at paragraph/section boundaries."""
+    """Smart chunking: section headings → paragraphs → lines.
+
+    Strategy:
+    1. Detect structural markers (## headings, \\section{}, def/class)
+    2. Split at those markers into semantic sections
+    3. Merge small adjacent sections to fill up to max_chars
+    4. Break any oversized section at paragraph then line boundaries
+    """
     if len(text) <= max_chars:
         return [text]
 
-    chunks = []
-    lines = text.split('\n')
-    current_chunk = []
-    current_len = 0
+    # Step 1: try structural split
+    pattern = _detect_section_pattern(text)
+    if pattern:
+        sections = _split_by_pattern(text, pattern)
+    else:
+        # Fallback: split by paragraphs
+        sections = _split_by_paragraphs(text)
+        if len(sections) <= 1:
+            # No paragraphs either, just lines
+            return _break_oversized_by_lines(text, max_chars)
 
-    for line in lines:
-        line_len = len(line) + 1  # +1 for newline
-        # If adding this line would exceed limit, flush current chunk
-        if current_len + line_len > max_chars and current_chunk:
-            chunks.append('\n'.join(current_chunk))
-            current_chunk = []
-            current_len = 0
-        current_chunk.append(line)
-        current_len += line_len
+    # Step 2: merge small adjacent sections
+    merged = _merge_small_chunks(sections, max_chars)
 
-    if current_chunk:
-        chunks.append('\n'.join(current_chunk))
+    # Step 3: break any oversized merged sections
+    final = []
+    for chunk in merged:
+        if len(chunk) > max_chars:
+            final.extend(_break_oversized(chunk, max_chars))
+        else:
+            final.append(chunk)
 
-    return chunks
+    return final
 
 # ---------------------------------------------------------------------------
 # Main
