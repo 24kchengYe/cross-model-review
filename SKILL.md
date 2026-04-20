@@ -1,19 +1,20 @@
 ---
-name: gpt
+name: cross-review
 description: |
   Cross-model review: send Claude's output to an external LLM for independent review via OpenRouter.
   Each model has its own slash command for quick access.
 
   Trigger on these commands:
-  - "/gpt" — review with GPT-4o
+  - "/cross-review" — review with default model (GPT)
+  - "/cross-review setup" — configure API key
+  - "/gpt" — review with GPT
   - "/deepseek" — review with DeepSeek
   - "/gemini" — review with Gemini
-  - "/glm" — review with GLM-4 (智谱)
+  - "/glm" — review with GLM (智谱)
   - "/minimax" — review with MiniMax
   - "/qwen" — review with Qwen (通义千问)
   - "/llama" — review with Llama
   - "/mistral" — review with Mistral
-  - "/gpt setup" — configure API key
 
   Also trigger on phrases:
   - "让GPT审阅", "让别的模型看看", "交叉审阅", "cross review", "second opinion"
@@ -68,7 +69,7 @@ Parse the ARGUMENTS to determine model and mode:
 - `/gpt code` → model=gpt, mode=code
 - `/deepseek` → model=deepseek, mode=auto-detect
 - `/deepseek formula` → model=deepseek, mode=formula
-- `/gpt setup` → run setup workflow
+- `"setup"` or `"cross-review setup"` → run setup workflow
 - `/gpt --save` → review + save result
 - `/gpt --save formula` → review with formula mode + save
 
@@ -81,7 +82,7 @@ will contain the actual command typed by the user. Parse rules:
 When the Skill tool is invoked, ARGUMENTS may look like:
 - `""` (empty) → this is `/gpt` with no args → model=gpt
 - `"formula"` → `/gpt formula` → model=gpt, mode=formula  
-- `"setup"` → `/gpt setup` → run setup
+- `"setup"` → `/cross-review setup` → run setup
 - `"--save formula"` → model=gpt, mode=formula, save=true
 
 For other models, Claude should detect from the user's message which model they want:
@@ -140,7 +141,7 @@ So parse ARGUMENTS as: `[model_alias] [mode] [--save]`
    - Create `.reviews/` in cwd if needed
    - Save to `.reviews/review_{YYYYMMDD_HHMMSS}_{model}.md`
 
-## Workflow: Setup (`/gpt setup`)
+## Workflow: Setup (`/cross-review setup`)
 
 1. Check current config:
    ```bash
@@ -198,7 +199,7 @@ The review script handles large content automatically:
 
 ## Error Handling
 
-- **No API key**: Guide to `/gpt setup`
+- **No API key**: Guide to `/cross-review setup`
 - **Network error**: Show error, suggest checking proxy (`HTTPS_PROXY`)
 - **403 on Gemini**: Note that Google models are blocked in China, suggest DeepSeek/GLM
 
