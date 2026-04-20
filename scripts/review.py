@@ -366,6 +366,46 @@ def split_into_chunks(text, max_chars=10000):
 
     return final
 
+def extract_outline(text, max_outline_chars=1500):
+    """Extract a structural outline: headings + first sentence of each paragraph.
+
+    This gives the review model global context for each chunk, so it knows
+    where the chunk sits in the overall document.
+    """
+    lines = text.split('\n')
+    outline_parts = []
+    in_paragraph = False
+
+    for line in lines:
+        stripped = line.strip()
+        # Headings (Markdown, LaTeX, org-mode)
+        if re.match(r'^#{1,4}\s+', stripped):
+            outline_parts.append(stripped)
+            in_paragraph = False
+        elif re.match(r'^\\(?:section|subsection|chapter)\{', stripped):
+            outline_parts.append(stripped)
+            in_paragraph = False
+        elif re.match(r'^\*{1,3}\s+', stripped):
+            outline_parts.append(stripped)
+            in_paragraph = False
+        # First sentence of a new paragraph (after blank line)
+        elif not stripped:
+            in_paragraph = False
+        elif not in_paragraph and len(stripped) > 10:
+            # Take first sentence (up to first period/。or 80 chars)
+            first_sent = re.split(r'[.。!！?？]\s', stripped)
+            sentence = first_sent[0][:80]
+            if sentence != stripped[:80]:
+                sentence += "..."
+            outline_parts.append(f"  - {sentence}")
+            in_paragraph = True
+
+    outline = '\n'.join(outline_parts)
+    # Truncate if too long
+    if len(outline) > max_outline_chars:
+        outline = outline[:max_outline_chars] + "\n  ... (大纲已截断)"
+    return outline
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -466,17 +506,24 @@ def main():
         result = call_api(model_id, system_prompt, content, proxy)
         print(result)
     else:
-        # Chunked review: split → review each → summarize
+        # Chunked review: split → outline → review each with context → summarize
         chunks = split_into_chunks(content, chunk_size)
         total = len(chunks)
         print(f"[Review] {model_id} / mode={args.mode} / {content_len} chars -> {total} chunks", file=sys.stderr)
+
+        # Extract global outline so each chunk reviewer knows the full structure
+        outline = extract_outline(content)
+        print(f"[Outline] {len(outline)} chars", file=sys.stderr)
 
         chunk_reviews = []
         for i, chunk in enumerate(chunks):
             chunk_prompt = (
                 f"{system_prompt}\n\n"
-                f"--- 这是第 {i+1}/{total} 部分（共 {total} 部分）---\n"
-                f"请审阅这一部分的内容，指出其中的问题。注意这只是完整文档的一个片段。"
+                f"你正在审阅一篇完整文档的第 {i+1}/{total} 部分。\n"
+                f"以下是整篇文档的结构大纲，帮你理解当前片段在全文中的位置：\n"
+                f"---大纲开始---\n{outline}\n---大纲结束---\n\n"
+                f"请审阅以下第 {i+1} 部分的内容，指出其中的问题。"
+                f"如果发现需要参照其他部分才能判断的问题，请标注出来。"
             )
             print(f"[Chunk {i+1}/{total}] {len(chunk)} chars ...", file=sys.stderr)
             review = call_api(model_id, chunk_prompt, chunk, proxy)
