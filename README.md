@@ -85,73 +85,162 @@ Append a mode keyword to specialize the review prompt:
 
 Mode is auto-detected from content when not specified (LaTeX formulas → `formula`, `def`/`class` → `code`, etc.).
 
-## Large Content Handling
+## How It Works
 
-**Content is never truncated or compressed.** The script handles large files automatically:
+Three participants, clear division of labor:
 
 ```
-Content arrives
-    │
-    ├── <= chunk_size? → Single API call, done ✓
-    │
-    └── > chunk_size? → Smart chunked review:
-            │
-            ├── 1. Detect structure (## headings / def functions / \section{} / paragraphs)
-            ├── 2. Split at semantic boundaries (never mid-sentence)
-            ├── 3. Merge small adjacent sections to fill chunks
-            ├── 4. Extract global outline (headings + first sentences)
-            ├── 5. Review each chunk with outline context injected
-            └── 6. Merge all chunk reviews: dedup, sort by severity, cross-chunk issues
+┌─ You ──────────────────────────────────────────────────────────────┐
+│  Type: /deepseek formula                                           │
+└────────────────────────────┬───────────────────────────────────────┘
+                             │
+                             ▼
+┌─ Claude (your local agent, Anthropic subscription) ───────────────┐
+│                                                                    │
+│  1. Read conversation context, find the content to review          │
+│  2. Write FULL content to /tmp/gpt_review_input.txt                │
+│  3. Call: python review.py --model deepseek --mode formula         │
+│     --file /tmp/gpt_review_input.txt                               │
+│  4. Display the result in conversation                             │
+│                                                                    │
+│  Cost: Claude subscription only, no extra token for chunking       │
+│  Claude does NOT split, summarize, or process the content itself   │
+└────────────────────────────┬───────────────────────────────────────┘
+                             │ subprocess call
+                             ▼
+┌─ review.py (pure Python, runs locally, zero AI cost) ─────────────┐
+│                                                                    │
+│  1. Load API key from _config.json                                 │
+│  2. Auto-detect proxy (env vars → Windows registry)                │
+│  3. Resolve "deepseek" → "deepseek/deepseek-v3.2"                 │
+│  4. Look up context_length=163840 → chunk_size=54613 chars         │
+│  5. Content 20KB? < 54K → single shot, skip to step 8             │
+│     Content 200KB? > 54K → semantic chunking (steps 6-7)          │
+│  6. LOCAL chunking (regex, zero AI calls):                         │
+│     - Detect structure: ## headings / def functions / \section{}   │
+│     - Split at those boundaries                                    │
+│     - Merge small neighbors, break oversized ones                  │
+│  7. Extract outline (headings + first sentences) — also LOCAL      │
+│  8. Send to OpenRouter API (external model)                        │
+│  9. If chunked: send N chunks + 1 merge call = N+1 API calls      │
+│  10. Return merged review to stdout                                │
+│                                                                    │
+└────────────────────────────┬───────────────────────────────────────┘
+                             │ stdout
+                             ▼
+┌─ External Model (GPT/DeepSeek/Gemini/..., via OpenRouter) ────────┐
+│                                                                    │
+│  Receives: system prompt (review instructions)                     │
+│          + document outline (for chunked mode)                     │
+│          + content chunk                                           │
+│  Returns: review comments                                          │
+│                                                                    │
+│  Cost: OpenRouter API pricing (e.g. DeepSeek ~$0.01/chunk)         │
+└────────────────────────────────────────────────────────────────────┘
 ```
 
-**chunk_size is computed automatically from each model's context window** (`context_length / 3`):
+**Key point: chunking is done by Python regex locally, not by any AI model.** No Claude tokens, no external API calls are spent on splitting. AI is only used for the actual review.
 
-| Model | Context Window | chunk_size | 100KB file needs |
-|-------|---------------|------------|------------------|
-| GPT-5.4 | 1.05M tokens | ~341K chars | **1 call** |
-| DeepSeek V3.2 | 164K tokens | ~53K chars | 2 chunks → 3 calls |
-| Qwen3.6 | 1M tokens | ~325K chars | **1 call** |
-| GPT-4o (legacy) | 128K tokens | ~42K chars | 3 chunks → 4 calls |
+## Large Content: Chunking Strategy
+
+**Content is never truncated or compressed.** When content exceeds the model's capacity, `review.py` splits it locally using a three-tier strategy:
+
+### Tier 1: Structural Split (best quality)
+
+The script uses regex to detect document structure markers. The first pattern with 3+ matches wins:
+
+| Content Type | Pattern Detected | Split Points |
+|-------------|-----------------|--------------|
+| Markdown | `## Heading` / `### Heading` | Each section becomes a chunk |
+| LaTeX | `\section{}` / `\subsection{}` | Each section becomes a chunk |
+| Python/JS | `def func()` / `class Foo` / `function bar()` | Each function/class becomes a chunk |
+| Org-mode | `* Heading` / `** Heading` | Each heading becomes a chunk |
+
+### Tier 2: Paragraph Split (fallback)
+
+If no structural markers found (plain text, CSV descriptions, etc.):
+- Split at double newlines (`\n\n`) — paragraph boundaries
+- Never cuts mid-sentence
+
+### Tier 3: Line Split (last resort)
+
+If a single paragraph/section exceeds chunk_size:
+- Split at line boundaries (`\n`)
+- Guaranteed to fit within chunk_size
+
+### Post-split Processing
+
+After splitting:
+1. **Merge small neighbors** — adjacent chunks below chunk_size are combined (avoids sending 50-char chunks)
+2. **Break oversized** — any chunk still > chunk_size goes through Tier 2 → Tier 3 recursively
+3. **Extract outline** — headings + first sentence of each paragraph (regex, no AI)
+4. **Inject outline into each chunk** — so the reviewer knows "I'm reading Section 3 of a document about X"
+
+### chunk_size Auto-Calculation
+
+`chunk_size = model_context_length / 3`, clamped to [10K, 500K] chars.
+
+The `/3` ratio leaves room for: system prompt (~500 tokens) + outline (~1500 chars) + model output (~4096 tokens).
+
+| Model | Context Window | Auto chunk_size | 100KB file |
+|-------|---------------|-----------------|------------|
+| GPT-5.4 | 1.05M tokens | **341K chars** | 1 call |
+| Qwen3.6 | 1M tokens | **325K chars** | 1 call |
+| Mistral Large | 262K tokens | **85K chars** | 2 chunks → 3 calls |
+| DeepSeek V3.2 | 164K tokens | **53K chars** | 2 chunks → 3 calls |
+| GPT-4o | 128K tokens | **42K chars** | 3 chunks → 4 calls |
 
 Override with `--chunk-size 50000` if needed.
 
-## How It Works
+### Chunked Review Flow
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│ Claude Code conversation                                 │
-│                                                          │
-│  You: /deepseek formula                                  │
-│                                                          │
-│  Claude: identifies content → writes to temp file        │
-│          → calls review.py → displays result             │
-│                                                          │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │ review.py (pure Python, zero dependencies)          │ │
-│  │                                                     │ │
-│  │  1. Load API key from _config.json                  │ │
-│  │  2. Auto-detect proxy (env vars → Windows registry) │ │
-│  │  3. Resolve model alias → OpenRouter model ID       │ │
-│  │  4. Compute chunk_size from model context window    │ │
-│  │  5. If needed: semantic chunking + outline inject   │ │
-│  │  6. Call OpenRouter API (OpenAI-compatible format)   │ │
-│  │  7. Return review result to stdout                  │ │
-│  └──────────────────────────┬──────────────────────────┘ │
-│                              │                            │
-│                              ▼                            │
-│  ═══════════════════════════════════════                  │
-│  Cross-Model Review — DeepSeek V3.2                      │
-│  ═══════════════════════════════════════                  │
-│                                                          │
-│  1. Formula issue: Moran's I missing ...                 │
-│  2. Statistical concern: weight matrix ...               │
-│  ...                                                     │
-│  ═══════════════════════════════════════                  │
-│                                                          │
-│  You: OK, fix issue #1 and #3                            │
-│  Claude: (applies fixes based on external feedback)      │
-└─────────────────────────────────────────────────────────┘
+200KB Markdown file (EXPERIMENT_LOG.md)
+         │
+         ▼  review.py (LOCAL, Python regex)
+┌─────────────────────────────────┐
+│ Detect: ## headings (12 found)  │  ← regex, zero AI cost
+│ Split into 12 sections          │
+│ Merge small ones → 4 chunks    │
+│ Extract outline (32 lines)      │
+└────────┬────────────────────────┘
+         │
+         ▼  Send to External Model (4+1 API calls)
+┌─────────────────────────────────────────────────────┐
+│                                                      │
+│  Call 1: [outline] + Chunk 1 (§1-§3)  → Review 1   │
+│  Call 2: [outline] + Chunk 2 (§4-§6)  → Review 2   │
+│  Call 3: [outline] + Chunk 3 (§7-§9)  → Review 3   │
+│  Call 4: [outline] + Chunk 4 (§10-§12) → Review 4  │
+│                                                      │
+│  Call 5: Merge Reviews 1-4                           │
+│          → Dedup, sort by severity                   │
+│          → Combine cross-chunk issues                │
+│          → Final merged review                       │
+│                                                      │
+└─────────────────────┬───────────────────────────────┘
+                      │
+                      ▼
+         Merged review displayed in Claude Code
 ```
+
+The outline injected into each chunk looks like:
+```
+---大纲开始---
+## §1 Introduction
+  - This study investigates urban building density...
+## §2 Methods
+  - We use Moran's I to detect spatial autocorrelation...
+## §3 Data
+  - Street-view images from 74 Chinese cities...
+...
+---大纲结束---
+
+你正在审阅第 2/4 部分。请审阅以下内容：
+(actual chunk content here)
+```
+
+This way the reviewer always knows the full document structure, even when reading one chunk.
 
 ## Updating Models
 
