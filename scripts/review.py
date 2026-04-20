@@ -59,32 +59,42 @@ def detect_proxy():
 # Model aliases → OpenRouter model IDs
 # ---------------------------------------------------------------------------
 
-MODEL_ALIASES = {
+# (model_id, context_length_tokens)
+# context_length from OpenRouter API, last updated 2026-04-20
+# chunk_size = context_length * 2 (chars ≈ tokens*2 for mixed zh/en) / 2 = context_length
+# i.e. we use roughly half the context window for content, rest for system prompt + outline + output
+MODEL_REGISTRY = {
     # OpenAI — GPT-5.4 series (2025-07)
-    "gpt":          "openai/gpt-5.4",
-    "gpt5":         "openai/gpt-5.4",
-    "gpt-pro":      "openai/gpt-5.4-pro",
-    "gpt-mini":     "openai/gpt-5.4-mini",
-    "gpt4o":        "openai/gpt-4o",
+    "gpt":          ("openai/gpt-5.4",                          1050000),
+    "gpt5":         ("openai/gpt-5.4",                          1050000),
+    "gpt-pro":      ("openai/gpt-5.4-pro",                     1050000),
+    "gpt-mini":     ("openai/gpt-5.4-mini",                     400000),
+    "gpt4o":        ("openai/gpt-4o",                            128000),
     # DeepSeek — V3.2 (2025-06)
-    "deepseek":     "deepseek/deepseek-v3.2",
-    "deepseek-r1":  "deepseek/deepseek-r1-0528",
+    "deepseek":     ("deepseek/deepseek-v3.2",                   163840),
+    "deepseek-r1":  ("deepseek/deepseek-r1-0528",                163840),
     # Google Gemini — 3.1 series (⚠️ 中国区 403，需代理)
-    "gemini":       "google/gemini-3.1-flash-lite-preview",
-    "gemini-pro":   "google/gemini-2.5-pro",
+    "gemini":       ("google/gemini-3.1-flash-lite-preview",    1048576),
+    "gemini-pro":   ("google/gemini-2.5-pro",                   1048576),
     # GLM / 智谱 — GLM-5.1 (2025-08, OpenRouter 前缀 z-ai)
-    "glm":          "z-ai/glm-5.1",
-    "glm-turbo":    "z-ai/glm-5-turbo",
+    "glm":          ("z-ai/glm-5.1",                             202752),
+    "glm-turbo":    ("z-ai/glm-5-turbo",                         202752),
     # MiniMax — M2.7 (2025-06)
-    "minimax":      "minimax/minimax-m2.7",
+    "minimax":      ("minimax/minimax-m2.7",                     196608),
     # Qwen / 通义千问 — Qwen3.6 (2025-08)
-    "qwen":         "qwen/qwen3.6-plus",
-    "qwen-fast":    "qwen/qwen3.5-flash-02-23",
+    "qwen":         ("qwen/qwen3.6-plus",                       1000000),
+    "qwen-fast":    ("qwen/qwen3.5-flash-02-23",                1000000),
     # Meta Llama 4 — Maverick (1M ctx)
-    "llama":        "meta-llama/llama-4-maverick",
+    "llama":        ("meta-llama/llama-4-maverick",              1048576),
     # Mistral — Large 2512 (2025-06)
-    "mistral":      "mistralai/mistral-large-2512",
+    "mistral":      ("mistralai/mistral-large-2512",              262144),
 }
+
+# Backward-compatible alias dict
+MODEL_ALIASES = {k: v[0] for k, v in MODEL_REGISTRY.items()}
+
+# Default chunk size if model not in registry
+DEFAULT_CHUNK_SIZE = 10000
 
 # ---------------------------------------------------------------------------
 # Review mode system prompts
@@ -168,18 +178,41 @@ def resolve_model(alias):
     """Resolve a model alias to full OpenRouter model ID."""
     if not alias:
         return MODEL_ALIASES.get("gpt")
-    # Direct match
     if alias in MODEL_ALIASES:
         return MODEL_ALIASES[alias]
-    # Already a full model ID (contains '/')
     if '/' in alias:
         return alias
-    # Fuzzy: try prefix match
     for key, val in MODEL_ALIASES.items():
         if key.startswith(alias):
             return val
-    # Give up, pass through as-is
     return alias
+
+def get_model_chunk_size(alias):
+    """Calculate chunk size based on model's context window.
+
+    Formula: context_length_tokens / 2 (use half for content, half for prompt+output).
+    1 token ≈ 2 chars for mixed zh/en, so chars = tokens.
+    Clamp to [10000, 500000] to avoid extremes.
+    """
+    if alias and alias in MODEL_REGISTRY:
+        ctx = MODEL_REGISTRY[alias][1]
+    else:
+        # Try reverse lookup: model_id → find matching registry entry
+        model_id = resolve_model(alias)
+        ctx = None
+        for entry in MODEL_REGISTRY.values():
+            if entry[0] == model_id:
+                ctx = entry[1]
+                break
+        if ctx is None:
+            return DEFAULT_CHUNK_SIZE
+
+    # Half context for content, but token≈2 chars on average for mixed content
+    # So chunk_size_chars ≈ context_tokens / 2 * 2 = context_tokens
+    # But we want to be conservative (system prompt + outline + output eat tokens too)
+    # Use context / 3 as chars — safe for all languages
+    chunk_chars = ctx // 3
+    return max(10000, min(chunk_chars, 500000))
 
 # ---------------------------------------------------------------------------
 # API call
@@ -430,8 +463,8 @@ def main():
                         help="List review modes")
     parser.add_argument("--check", action="store_true",
                         help="Check API key and connectivity")
-    parser.add_argument("--chunk-size", type=int, default=10000,
-                        help="Max chars per chunk for chunked review (default 10000)")
+    parser.add_argument("--chunk-size", type=int, default=0,
+                        help="Max chars per chunk (0 = auto from model context window)")
 
     args = parser.parse_args()
 
@@ -498,7 +531,12 @@ def main():
     proxy = detect_proxy()
 
     content_len = len(content)
-    chunk_size = args.chunk_size
+    # chunk_size: user override > auto from model context > default
+    if args.chunk_size > 0:
+        chunk_size = args.chunk_size
+    else:
+        chunk_size = get_model_chunk_size(args.model)
+    print(f"[Config] chunk_size={chunk_size:,} chars (model ctx-based)", file=sys.stderr)
 
     if content_len <= chunk_size:
         # Single-shot review
