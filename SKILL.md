@@ -178,12 +178,29 @@ When user doesn't specify a mode, auto-detect from content:
 - Contains 论文/manuscript/abstract/introduction/methodology → paper
 - Otherwise → general
 
+## Large Content: Chunked Review (IMPORTANT)
+
+**NEVER compress/truncate content for review. That defeats the purpose.**
+
+The review script handles large content automatically:
+- Content <= 10,000 chars → single API call
+- Content > 10,000 chars → automatic chunked review:
+  1. Split at paragraph boundaries (never mid-sentence)
+  2. Each chunk reviewed independently ("this is part N/M")
+  3. Final merge call: dedup, sort by severity, combine cross-chunk issues
+  4. Total = N+1 API calls
+
+**Claude's job for large files:**
+1. Write the **FULL** content to `/tmp/gpt_review_input.txt` — do NOT truncate or extract
+2. Call: `python review.py --model {model} --mode {mode} --file /tmp/gpt_review_input.txt`
+3. The script handles everything. Present the merged result to user.
+4. Use `--chunk-size 15000` to adjust chunk size if needed (default 10000)
+
 ## Error Handling
 
 - **No API key**: Guide to `/gpt setup`
 - **Network error**: Show error, suggest checking proxy (`HTTPS_PROXY`)
 - **403 on Gemini**: Note that Google models are blocked in China, suggest DeepSeek/GLM
-- **Content too long (>12000 chars)**: Truncate with warning, suggest user select specific section
 
 ## Notes
 

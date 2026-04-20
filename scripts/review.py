@@ -235,6 +235,35 @@ def call_api(model_id, system_prompt, content, proxy=None):
         sys.exit(1)
 
 # ---------------------------------------------------------------------------
+# Chunking: split large content into reviewable pieces
+# ---------------------------------------------------------------------------
+
+def split_into_chunks(text, max_chars=10000):
+    """Split text into chunks, breaking at paragraph/section boundaries."""
+    if len(text) <= max_chars:
+        return [text]
+
+    chunks = []
+    lines = text.split('\n')
+    current_chunk = []
+    current_len = 0
+
+    for line in lines:
+        line_len = len(line) + 1  # +1 for newline
+        # If adding this line would exceed limit, flush current chunk
+        if current_len + line_len > max_chars and current_chunk:
+            chunks.append('\n'.join(current_chunk))
+            current_chunk = []
+            current_len = 0
+        current_chunk.append(line)
+        current_len += line_len
+
+    if current_chunk:
+        chunks.append('\n'.join(current_chunk))
+
+    return chunks
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -258,6 +287,8 @@ def main():
                         help="List review modes")
     parser.add_argument("--check", action="store_true",
                         help="Check API key and connectivity")
+    parser.add_argument("--chunk-size", type=int, default=10000,
+                        help="Max chars per chunk for chunked review (default 10000)")
 
     args = parser.parse_args()
 
@@ -323,10 +354,55 @@ def main():
     # Detect proxy
     proxy = detect_proxy()
 
-    # Call
-    print(f"[Review] {model_id} / mode={args.mode}", file=sys.stderr)
-    result = call_api(model_id, system_prompt, content, proxy)
-    print(result)
+    content_len = len(content)
+    chunk_size = args.chunk_size
+
+    if content_len <= chunk_size:
+        # Single-shot review
+        print(f"[Review] {model_id} / mode={args.mode} / {content_len} chars", file=sys.stderr)
+        result = call_api(model_id, system_prompt, content, proxy)
+        print(result)
+    else:
+        # Chunked review: split → review each → summarize
+        chunks = split_into_chunks(content, chunk_size)
+        total = len(chunks)
+        print(f"[Review] {model_id} / mode={args.mode} / {content_len} chars -> {total} chunks", file=sys.stderr)
+
+        chunk_reviews = []
+        for i, chunk in enumerate(chunks):
+            chunk_prompt = (
+                f"{system_prompt}\n\n"
+                f"--- 这是第 {i+1}/{total} 部分（共 {total} 部分）---\n"
+                f"请审阅这一部分的内容，指出其中的问题。注意这只是完整文档的一个片段。"
+            )
+            print(f"[Chunk {i+1}/{total}] {len(chunk)} chars ...", file=sys.stderr)
+            review = call_api(model_id, chunk_prompt, chunk, proxy)
+            chunk_reviews.append(review)
+            print(f"[Chunk {i+1}/{total}] done", file=sys.stderr)
+
+        # Summarize all chunk reviews
+        print(f"[Summary] merging {total} chunk reviews ...", file=sys.stderr)
+        summary_prompt = (
+            "你刚才分 {total} 次审阅了一篇完整文档的各个部分。"
+            "以下是每个部分的审阅结果。请合并去重，输出一份完整的审阅意见：\n"
+            "1. 去掉重复的问题\n"
+            "2. 按严重程度排序（最严重的在前）\n"
+            "3. 如果某个问题跨越多个部分，合并说明\n"
+            "4. 最后给出总体评价和改进建议\n"
+            "用中文回复。"
+        ).format(total=total)
+
+        all_reviews = "\n\n".join(
+            f"=== 第 {i+1}/{total} 部分审阅 ===\n{r}"
+            for i, r in enumerate(chunk_reviews)
+        )
+        result = call_api(model_id, summary_prompt, all_reviews, proxy)
+
+        # Output: summary first, then individual chunk reviews as appendix
+        print(result)
+        print(f"\n{'='*60}")
+        print(f"以上为 {total} 个分块审阅的合并结果。")
+        print(f"总内容: {content_len} chars / 分块大小: {chunk_size} chars")
 
 
 if __name__ == "__main__":
